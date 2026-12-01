@@ -1,0 +1,6 @@
+/target/
+/captures/
+/mcp/captures/
+.env
+.env.*
+!.env.example
