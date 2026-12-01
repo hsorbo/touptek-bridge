@@ -1,10 +1,10 @@
-//! ToupTek device-profile functions mapped to the firmware's nominal UVC controls.
-use crate::native;
+//! Device-profile direct controls: the corrected microscope functions carried by
+//! the firmware's nominal UVC controls, plus OS-independent batch validation,
+//! readback and rollback. Platform backends implement [`ControlIo`].
 use anyhow::{Result, bail, ensure};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use v4l::{Device, v4l_sys as sys};
 
 #[derive(
     Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
@@ -19,6 +19,32 @@ pub enum Setting {
     WbBlue,
 }
 
+/// UVC entity on the video-control interface (interface 0) of this firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UvcUnit {
+    CameraTerminal,
+    ProcessingUnit,
+}
+impl UvcUnit {
+    pub fn id(self) -> u8 {
+        match self {
+            Self::CameraTerminal => 1,
+            Self::ProcessingUnit => 2,
+        }
+    }
+}
+
+/// The nominal UVC control that actually carries a microscope function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UvcControl {
+    pub unit: UvcUnit,
+    pub selector: u8,
+    /// Nominal UVC/V4L2 name; misleading on this firmware.
+    pub nominal_name: &'static str,
+    /// Two-byte payload signedness per the UVC specification.
+    pub signed: bool,
+}
+
 impl Setting {
     pub const ALL: [Self; 6] = [
         Self::Focus,
@@ -28,24 +54,22 @@ impl Setting {
         Self::WbGreen,
         Self::WbBlue,
     ];
-    pub fn id(self) -> u32 {
-        match self {
-            Self::Focus => sys::V4L2_CID_BACKLIGHT_COMPENSATION,
-            Self::ExposureTime => sys::V4L2_CID_BRIGHTNESS,
-            Self::Gain => sys::V4L2_CID_GAIN,
-            Self::WbRed => sys::V4L2_CID_FOCUS_ABSOLUTE,
-            Self::WbGreen => sys::V4L2_CID_CONTRAST,
-            Self::WbBlue => sys::V4L2_CID_SHARPNESS,
-        }
-    }
-    pub fn kernel_name(self) -> &'static str {
-        match self {
-            Self::Focus => "backlight_compensation",
-            Self::ExposureTime => "brightness",
-            Self::Gain => "gain",
-            Self::WbRed => "focus_absolute",
-            Self::WbGreen => "contrast",
-            Self::WbBlue => "sharpness",
+    /// Captured ToupLite traffic established these mappings; see ASTRA notes.
+    pub fn uvc(self) -> UvcControl {
+        use UvcUnit::{CameraTerminal as CT, ProcessingUnit as PU};
+        let (unit, selector, nominal_name, signed) = match self {
+            Self::Focus => (PU, 0x01, "backlight_compensation", false),
+            Self::ExposureTime => (PU, 0x02, "brightness", true),
+            Self::Gain => (PU, 0x04, "gain", false),
+            Self::WbRed => (CT, 0x06, "focus_absolute", false),
+            Self::WbGreen => (PU, 0x03, "contrast", false),
+            Self::WbBlue => (PU, 0x08, "sharpness", false),
+        };
+        UvcControl {
+            unit,
+            selector,
+            nominal_name,
+            signed,
         }
     }
 }
@@ -53,15 +77,25 @@ impl Setting {
 #[derive(Debug, Clone, Serialize)]
 pub struct ControlInfo {
     pub setting: Setting,
-    pub kernel_id: u32,
-    pub kernel_name: String,
+    /// The misleading nominal UVC/V4L2 control name that carries this function.
+    pub nominal_name: &'static str,
+    /// Platform access path: `v4l2` (Linux ioctls) or `uvc` (class requests over libusb).
+    pub native_api: &'static str,
+    /// V4L2 control id, or `unit << 8 | selector` for UVC.
+    pub native_id: u32,
+    /// V4L2 control flags, or the UVC GET_INFO capability byte.
+    pub native_flags: u32,
+    /// Derived by the backend from `native_flags`.
+    pub writable: bool,
     pub min: i64,
     pub max: i64,
     pub step: u64,
     pub default: i64,
-    pub flags: u32,
     pub units: &'static str,
 }
+
+pub const RAW_UNITS: &str =
+    "raw firmware units; focus and exposure are not calibrated physical units";
 
 #[derive(Debug, Serialize)]
 pub struct ControlState {
@@ -84,31 +118,6 @@ pub trait ControlIo {
     fn write(&mut self, setting: Setting, value: i64) -> Result<()>;
 }
 
-pub struct V4lControls<'a>(pub &'a Device);
-
-impl ControlIo for V4lControls<'_> {
-    fn inspect(&mut self, setting: Setting) -> Result<ControlInfo> {
-        let query = native::query_control(self.0, setting.id())?;
-        Ok(ControlInfo {
-            setting,
-            kernel_id: setting.id(),
-            kernel_name: setting.kernel_name().into(),
-            min: query.minimum,
-            max: query.maximum,
-            step: query.step,
-            default: query.default_value,
-            flags: query.flags,
-            units: "raw firmware units; focus and exposure are not calibrated physical units",
-        })
-    }
-    fn read(&mut self, setting: Setting) -> Result<i64> {
-        native::get_integer(self.0, setting.id())
-    }
-    fn write(&mut self, setting: Setting, value: i64) -> Result<()> {
-        native::set_integer(self.0, setting.id(), value)
-    }
-}
-
 pub fn read_all(io: &mut impl ControlIo) -> Result<Vec<ControlState>> {
     Setting::ALL
         .into_iter()
@@ -122,15 +131,12 @@ pub fn read_all(io: &mut impl ControlIo) -> Result<Vec<ControlState>> {
 }
 
 fn validate(info: &ControlInfo, value: i64) -> Result<()> {
-    let blocked = sys::V4L2_CTRL_FLAG_DISABLED
-        | sys::V4L2_CTRL_FLAG_READ_ONLY
-        | sys::V4L2_CTRL_FLAG_GRABBED
-        | sys::V4L2_CTRL_FLAG_INACTIVE;
     ensure!(
-        info.flags & blocked == 0,
-        "{:?} is not currently writable (flags {:#x})",
+        info.writable,
+        "{:?} is not currently writable ({} flags {:#x})",
         info.setting,
-        info.flags
+        info.native_api,
+        info.native_flags
     );
     ensure!(
         info.min <= info.max && info.step > 0,
@@ -256,13 +262,15 @@ mod tests {
         fn inspect(&mut self, setting: Setting) -> Result<ControlInfo> {
             Ok(ControlInfo {
                 setting,
-                kernel_id: setting.id(),
-                kernel_name: setting.kernel_name().into(),
+                nominal_name: setting.uvc().nominal_name,
+                native_api: "mock",
+                native_id: 0,
+                native_flags: 0,
+                writable: true,
                 min: 0,
                 max: 100,
                 step: 2,
                 default: 10,
-                flags: 0,
                 units: "raw",
             })
         }
@@ -285,9 +293,40 @@ mod tests {
     }
     #[test]
     fn actual_mapping_is_not_nominal_uvc() {
-        assert_eq!(Setting::Focus.id(), sys::V4L2_CID_BACKLIGHT_COMPENSATION);
-        assert_eq!(Setting::WbRed.id(), sys::V4L2_CID_FOCUS_ABSOLUTE);
-        assert_eq!(Setting::ExposureTime.id(), sys::V4L2_CID_BRIGHTNESS);
+        let focus = Setting::Focus.uvc();
+        assert_eq!(
+            (focus.unit, focus.selector),
+            (UvcUnit::ProcessingUnit, 0x01)
+        );
+        assert_eq!(focus.nominal_name, "backlight_compensation");
+        let red = Setting::WbRed.uvc();
+        assert_eq!((red.unit, red.selector), (UvcUnit::CameraTerminal, 0x06));
+        assert_eq!(Setting::ExposureTime.uvc().nominal_name, "brightness");
+    }
+    #[test]
+    fn unwritable_controls_are_refused_before_io() {
+        struct ReadOnly(Mock);
+        impl ControlIo for ReadOnly {
+            fn inspect(&mut self, setting: Setting) -> Result<ControlInfo> {
+                Ok(ControlInfo {
+                    writable: false,
+                    ..self.0.inspect(setting)?
+                })
+            }
+            fn read(&mut self, setting: Setting) -> Result<i64> {
+                self.0.read(setting)
+            }
+            fn write(&mut self, setting: Setting, value: i64) -> Result<()> {
+                self.0.write(setting, value)
+            }
+        }
+        let mut io = ReadOnly(Mock::new());
+        let change = Change {
+            setting: Setting::Gain,
+            value: 22,
+        };
+        assert!(set(&mut io, &[change]).is_err());
+        assert!(io.0.writes.is_empty());
     }
     #[test]
     fn readback_mismatch_triggers_restoration() {

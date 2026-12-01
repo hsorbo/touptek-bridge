@@ -1,6 +1,7 @@
-//! ToupTek device-profile command protocol, independent of libusb and MCP.
-use crate::discovery::{self, Microscope};
-use anyhow::{Context, Result, bail, ensure};
+//! ToupTek device-profile private command protocol, independent of libusb, the
+//! operating system and MCP. Backends supply a [`ControlPipe`], plus
+//! [`InterfaceOwnership`] where the OS video driver blocks shared requests.
+use anyhow::{Context, Result, ensure};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, thread, time::Duration};
@@ -104,7 +105,7 @@ pub struct PrivateChange {
 
 pub fn catalog() -> serde_json::Value {
     serde_json::json!({
-        "access": "Native libusb; explicitly authorized detach/reattach interrupts video",
+        "access": "Native libusb class requests on the camera terminal; see private_access for whether video is interrupted on this platform",
         "readback_verified": false,
         "limits": "Conservative observed-value envelopes; NOT established firmware ranges",
         "controls": PrivateSetting::ALL.into_iter().map(|setting| {
@@ -186,94 +187,73 @@ impl WireWrite {
     }
 }
 
-/// Interface ownership and USB transfers are mockable, including cleanup errors.
-pub trait Transport {
-    fn driver_active(&mut self) -> Result<bool>;
-    fn detach(&mut self) -> Result<()>;
-    fn claim(&mut self) -> Result<()>;
-    fn release(&mut self) -> Result<()>;
-    fn attach(&mut self) -> Result<()>;
+/// Class requests on the device's default control pipe. Mockable.
+pub trait ControlPipe {
     fn write(&mut self, write: &WireWrite) -> Result<usize>;
     fn gap(&mut self) {
         thread::sleep(Duration::from_millis(2));
     }
 }
 
-pub struct RusbTransport {
-    handle: rusb::DeviceHandle<rusb::GlobalContext>,
+/// Exclusive ownership of the video-control interface, for platforms whose
+/// video driver refuses class requests from other clients. Mockable, including
+/// cleanup errors.
+pub trait InterfaceOwnership {
+    fn driver_active(&mut self) -> Result<bool>;
+    fn detach(&mut self) -> Result<()>;
+    fn claim(&mut self) -> Result<()>;
+    fn release(&mut self) -> Result<()>;
+    fn attach(&mut self) -> Result<()>;
 }
-impl RusbTransport {
-    pub fn open(camera: &Microscope) -> Result<Self> {
-        discovery::require_profile(camera)?;
-        let device = rusb::devices()?
-            .iter()
-            .find(|d| d.bus_number() == camera.bus && d.address() == camera.address)
-            .context("USB device disappeared")?;
-        let desc = device.device_descriptor()?;
-        let ports = camera
-            .id
-            .split_once('-')
-            .context("Invalid USB port identity")?
-            .1
-            .split('.')
-            .map(str::parse::<u8>)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        ensure!(
-            device.port_numbers()? == ports,
-            "USB port identity changed; refusing writes"
-        );
-        ensure!(
-            desc.vendor_id() == discovery::VID
-                && desc.product_id() == discovery::PID
-                && desc.device_version() == rusb::Version::from_bcd(0x0419),
-            "USB identity/firmware changed; refusing writes"
-        );
-        let handle = device
-            .open()
-            .context("Open USB device; check user USB permissions")?;
-        if let Some(expected) = &camera.serial {
-            let actual = handle
-                .read_serial_number_string_ascii(&desc)
-                .context("Verify USB serial")?;
-            ensure!(&actual == expected, "USB serial changed; refusing writes");
-        }
-        Ok(Self { handle })
-    }
+
+/// How private commands reach the camera on a platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// The video driver is detached and interface 0 claimed; video is interrupted.
+    ExclusiveInterface,
+    /// Requests share the default control pipe with the video driver; video continues.
+    SharedControlPipe,
 }
-impl Transport for RusbTransport {
-    fn driver_active(&mut self) -> Result<bool> {
-        Ok(self.handle.kernel_driver_active(0)?)
-    }
-    fn detach(&mut self) -> Result<()> {
-        Ok(self.handle.detach_kernel_driver(0)?)
-    }
-    fn claim(&mut self) -> Result<()> {
-        Ok(self.handle.claim_interface(0)?)
-    }
-    fn release(&mut self) -> Result<()> {
-        Ok(self.handle.release_interface(0)?)
-    }
-    fn attach(&mut self) -> Result<()> {
-        Ok(self.handle.attach_kernel_driver(0)?)
-    }
-    fn write(&mut self, write: &WireWrite) -> Result<usize> {
-        Ok(self.handle.write_control(
-            write.request_type,
-            write.request,
-            write.value,
-            write.index,
-            &write.data,
-            Duration::from_millis(1500),
-        )?)
+
+impl Access {
+    pub fn interrupts_video(self) -> bool {
+        self == Self::ExclusiveInterface
     }
 }
 
-struct Session<'a, T: Transport> {
+fn write_pair(pipe: &mut impl ControlPipe, selector: u16, value: u16) -> Result<()> {
+    let length = pipe.write(&WireWrite::new(selector, value))?;
+    ensure!(length == 2, "Short USB write ({length}/2 bytes)");
+    Ok(())
+}
+
+/// Serialized command-select/data writes. Data is never sent after a failed or
+/// short selection.
+fn send(
+    pipe: &mut impl ControlPipe,
+    changes: &[PrivateChange],
+    completed: &mut Vec<PrivateChange>,
+) -> Result<()> {
+    for change in changes {
+        write_pair(pipe, 0x0f, change.setting.command())?;
+        pipe.gap();
+        write_pair(pipe, 0x0b, change.value)?;
+        completed.push(change.clone());
+        if change.setting.trailer() {
+            pipe.gap();
+            write_pair(pipe, 0x0f, 0x23)?;
+        }
+    }
+    Ok(())
+}
+
+struct Session<'a, T: InterfaceOwnership> {
     io: &'a mut T,
     detached: bool,
     claimed: bool,
 }
-impl<T: Transport> Session<'_, T> {
+impl<T: InterfaceOwnership> Session<'_, T> {
     fn cleanup(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         if self.claimed {
@@ -285,7 +265,7 @@ impl<T: Transport> Session<'_, T> {
         if self.detached {
             match self.io.attach() {
                 Ok(()) => self.detached = false,
-                Err(e) => errors.push(format!("reattach uvcvideo: {e:#}")),
+                Err(e) => errors.push(format!("reattach video driver: {e:#}")),
             }
         }
         ensure!(
@@ -295,13 +275,8 @@ impl<T: Transport> Session<'_, T> {
         );
         Ok(())
     }
-    fn write(&mut self, selector: u16, value: u16) -> Result<()> {
-        let length = self.io.write(&WireWrite::new(selector, value))?;
-        ensure!(length == 2, "Short USB write ({length}/2 bytes)");
-        Ok(())
-    }
 }
-impl<T: Transport> Drop for Session<'_, T> {
+impl<T: InterfaceOwnership> Drop for Session<'_, T> {
     fn drop(&mut self) {
         if let Err(error) = self.cleanup() {
             eprintln!("USB recovery failed: {error:#}");
@@ -313,19 +288,32 @@ impl<T: Transport> Drop for Session<'_, T> {
 pub struct PrivateReport {
     pub writes_completed: Vec<PrivateChange>,
     pub readback_verified: bool,
+    pub access: Access,
+    pub video_interrupted: bool,
     pub driver_was_bound: bool,
     pub driver_reattached: bool,
     pub warning: &'static str,
 }
 
-pub fn execute(
-    io: &mut impl Transport,
+fn partial_failure(
+    operation: &Result<()>,
+    cleanup: &Result<()>,
+    completed: &[PrivateChange],
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Private operation: {operation:?}; cleanup: {cleanup:?}; completed data writes: {completed:?}. Partial changes may remain. No verified private readback or rollback."
+    )
+}
+
+/// Detach the video driver, claim interface 0, write, then release and reattach.
+pub fn execute_exclusive<T: ControlPipe + InterfaceOwnership>(
+    io: &mut T,
     changes: &[PrivateChange],
     allow_interrupt_stream: bool,
 ) -> Result<PrivateReport> {
     ensure!(
         allow_interrupt_stream,
-        "Explicit allow_interrupt_stream=true is required after user permission: this operation detaches uvcvideo and tears down active video. Never run with ToupLite."
+        "Explicit allow_interrupt_stream=true is required after user permission: this operation detaches the video driver and tears down active video. Never run with ToupLite."
     );
     validate(changes)?;
     let driver_was_bound = io.driver_active()?;
@@ -342,36 +330,49 @@ pub fn execute(
         }
         session.io.claim()?;
         session.claimed = true;
-        for change in changes {
-            session.write(0x0f, change.setting.command())?;
-            session.io.gap();
-            session.write(0x0b, change.value)?;
-            writes_completed.push(change.clone());
-            if change.setting.trailer() {
-                session.io.gap();
-                session.write(0x0f, 0x23)?;
-            }
-        }
-        Ok(())
+        send(&mut *session.io, changes, &mut writes_completed)
     })();
     let cleanup = session.cleanup();
     if operation.is_err() || cleanup.is_err() {
-        bail!(
-            "Private operation: {operation:?}; cleanup: {cleanup:?}; completed data writes: {writes_completed:?}. Partial changes may remain. No verified private readback or rollback."
-        );
+        return Err(partial_failure(&operation, &cleanup, &writes_completed));
     }
     Ok(PrivateReport {
         writes_completed,
         readback_verified: false,
+        access: Access::ExclusiveInterface,
+        video_interrupted: true,
         driver_was_bound,
         driver_reattached: driver_was_bound,
         warning: "USB completion confirms writes only, not setting persistence or optical autofocus. Existing captures were interrupted. Rediscover video nodes. If the driver was originally unbound, it remains unbound.",
     })
 }
 
+/// Write over the control pipe shared with the bound video driver.
+pub fn execute_shared(
+    pipe: &mut impl ControlPipe,
+    changes: &[PrivateChange],
+) -> Result<PrivateReport> {
+    validate(changes)?;
+    let mut writes_completed = Vec::new();
+    let operation = send(pipe, changes, &mut writes_completed);
+    if operation.is_err() {
+        return Err(partial_failure(&operation, &Ok(()), &writes_completed));
+    }
+    Ok(PrivateReport {
+        writes_completed,
+        readback_verified: false,
+        access: Access::SharedControlPipe,
+        video_interrupted: false,
+        driver_was_bound: true,
+        driver_reattached: false,
+        warning: "USB completion confirms writes only, not setting persistence or optical autofocus. The video driver stayed bound; another application changing the same private selector concurrently could interleave commands.",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
     #[derive(Default)]
     struct Mock {
         events: Vec<String>,
@@ -388,7 +389,7 @@ mod tests {
             Ok(())
         }
     }
-    impl Transport for Mock {
+    impl InterfaceOwnership for Mock {
         fn driver_active(&mut self) -> Result<bool> {
             self.event("active")?;
             Ok(true)
@@ -405,6 +406,8 @@ mod tests {
         fn attach(&mut self) -> Result<()> {
             self.event("attach")
         }
+    }
+    impl ControlPipe for Mock {
         fn write(&mut self, w: &WireWrite) -> Result<usize> {
             self.writes.push(w.clone());
             self.event("write")?;
@@ -421,7 +424,7 @@ mod tests {
     #[test]
     fn exact_flip_setup_order_and_cleanup() {
         let mut mock = Mock::default();
-        let report = execute(&mut mock, &flip(), true).unwrap();
+        let report = execute_exclusive(&mut mock, &flip(), true).unwrap();
         assert_eq!(
             mock.writes,
             vec![
@@ -446,9 +449,9 @@ mod tests {
     #[test]
     fn no_consent_or_invalid_values_never_touch_usb() {
         let mut mock = Mock::default();
-        assert!(execute(&mut mock, &flip(), false).is_err());
+        assert!(execute_exclusive(&mut mock, &flip(), false).is_err());
         assert!(
-            execute(
+            execute_exclusive(
                 &mut mock,
                 &[PrivateChange {
                     setting: PrivateSetting::Hflip,
@@ -468,7 +471,7 @@ mod tests {
                 short: !fail,
                 ..Default::default()
             };
-            assert!(execute(&mut mock, &flip(), true).is_err());
+            assert!(execute_exclusive(&mut mock, &flip(), true).is_err());
             assert_eq!(mock.writes.len(), 1);
             assert_eq!(mock.writes[0].value, 0x0f00);
             assert!(mock.events.ends_with(&["release".into(), "attach".into()]));
@@ -480,14 +483,14 @@ mod tests {
             fail: Some("claim"),
             ..Default::default()
         };
-        assert!(execute(&mut mock, &flip(), true).is_err());
+        assert!(execute_exclusive(&mut mock, &flip(), true).is_err());
         assert_eq!(mock.events, vec!["active", "detach", "claim", "attach"]);
         let mut mock = Mock {
             fail: Some("attach"),
             ..Default::default()
         };
         assert!(
-            execute(&mut mock, &flip(), true)
+            execute_exclusive(&mut mock, &flip(), true)
                 .unwrap_err()
                 .to_string()
                 .contains("cleanup")
@@ -505,9 +508,37 @@ mod tests {
         assert!(default_changes(&[PrivateSetting::Gamma, PrivateSetting::Gamma]).is_err());
     }
     #[test]
+    fn shared_access_writes_without_touching_ownership() {
+        let mut mock = Mock::default();
+        let report = execute_shared(&mut mock, &flip()).unwrap();
+        assert_eq!(
+            mock.writes,
+            vec![
+                WireWrite::new(0x0f, 2),
+                WireWrite::new(0x0b, 1),
+                WireWrite::new(0x0f, 0x23)
+            ]
+        );
+        assert_eq!(mock.events, vec!["write", "write", "write"]);
+        assert!(!report.video_interrupted);
+        let mut mock = Mock {
+            short: true,
+            ..Default::default()
+        };
+        assert!(execute_shared(&mut mock, &flip()).is_err());
+        assert_eq!(mock.writes.len(), 1);
+        let mut mock = Mock::default();
+        let invalid = [PrivateChange {
+            setting: PrivateSetting::Hflip,
+            value: 2,
+        }];
+        assert!(execute_shared(&mut mock, &invalid).is_err());
+        assert!(mock.writes.is_empty());
+    }
+    #[test]
     fn once_command_uses_little_endian_data_without_flip_trailer() {
         let mut mock = Mock::default();
-        execute(
+        execute_exclusive(
             &mut mock,
             &[PrivateChange {
                 setting: PrivateSetting::AfMode,

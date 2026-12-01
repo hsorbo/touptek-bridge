@@ -1,6 +1,6 @@
 # touptek-bridge
 
-Native Linux tooling for ToupTek microscopes and cameras.
+Native Linux and macOS tooling for ToupTek microscopes and cameras.
 
 The current component is **[touptek-mcp](mcp/README.md)**, an MCP server with
 stdio and Streamable HTTP transports. The repository is a Rust workspace so
@@ -13,23 +13,27 @@ touptek-bridge/
 ├── Cargo.toml       # Workspace and shared package metadata
 ├── Cargo.lock
 ├── LICENSE          # MIT
-└── mcp/             # touptek-mcp server, native backend and tests
+└── mcp/             # touptek-mcp server, platform backends and tests
 ```
 
 ## Supported hardware
 
 - X5FCAM4K8MPA, USB `a547:000b`.
 - Firmware-specific controls are enabled only for `bcdDevice=0419`.
-- Native V4L2 capture returns original JPEG frames without image processing.
-- Private USB controls require explicit permission to interrupt video.
+- Linux: native V4L2 capture returns original JPEG frames without image processing.
+  Private USB controls require explicit permission to interrupt video.
+- macOS: AVFoundation capture (decoded by the OS, re-encoded as JPEG).
+  Direct and private controls share the USB control pipe with Apple's UVC
+  driver, so they do not interrupt video.
 
 Other hardware/firmware is not assumed compatible. This is an independent
 project, not an official ToupTek SDK or driver.
 
 ## Build and run
 
-Requires Linux, Rust 1.89+, a C toolchain, pkg-config, libusb development files,
-Linux V4L2 headers and libclang. The application never invokes external programs.
+Requires Rust 1.89+, a C toolchain, pkg-config and libusb. Linux additionally
+needs V4L2 headers and libclang; macOS needs the Xcode command-line tools
+(`brew install libusb pkgconf`). The application never invokes external programs.
 
 From the repository root:
 

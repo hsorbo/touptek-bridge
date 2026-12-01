@@ -150,12 +150,22 @@ fn stdio_schemas_discovery_and_guards_with_empty_path() {
         }
     }
     assert!(data(&client.good("list_microscopes", json!({})))["microscopes"].is_array());
-    client.bad("autofocus_once", json!({}));
+    // Without consent these are refused before USB only where private writes
+    // interrupt video. Elsewhere they would really write, so never send them.
+    #[cfg(target_os = "linux")]
+    {
+        client.bad("autofocus_once", json!({}));
+        client.bad(
+            "set_private_controls",
+            json!({"changes":[{"setting":"hflip","value":1}]}),
+        );
+        client.bad("reset_private_controls", json!({"settings":["gamma"]}));
+    }
+    // Out-of-envelope values are refused before any write on every platform.
     client.bad(
         "set_private_controls",
-        json!({"changes":[{"setting":"hflip","value":1}]}),
+        json!({"changes":[{"setting":"hflip","value":2}],"allow_interrupt_stream":true}),
     );
-    client.bad("reset_private_controls", json!({"settings":["gamma"]}));
     // A missing default is rejected before opening USB, even with the interlock set.
     client.bad(
         "reset_private_controls",
@@ -206,9 +216,17 @@ fn hardware_read_and_original_jpeg_with_empty_path() {
         );
         let metadata = data(&result);
         assert_eq!(metadata["frame"]["previous_format_restored"], true);
+        #[cfg(target_os = "linux")]
         assert_eq!(
             metadata["processing"],
             "none; original JPEG bytes from the microscope's MJPEG stream"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            metadata["processing"]
+                .as_str()
+                .unwrap()
+                .contains("re-encoded")
         );
         let image = result["content"]
             .as_array()
@@ -238,8 +256,9 @@ fn hardware_read_and_original_jpeg_with_empty_path() {
             before["video"]["current_format"]
         );
         eprintln!(
-            "Native capture, empty PATH: {width}x{height}, {} original JPEG bytes; previous format restored",
-            jpeg.len()
+            "Native capture, empty PATH: {width}x{height}, {} JPEG bytes ({}); previous format restored",
+            jpeg.len(),
+            metadata["processing"]
         );
     }
     assert_eq!(data(&client.good("get_controls", args)), controls);

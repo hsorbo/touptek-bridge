@@ -3,6 +3,7 @@ use rmcp::ServiceExt;
 use std::{net::SocketAddr, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 use touptek_mcp::http::{self, HttpConfig, TOKEN_ENV};
+use touptek_mcp::platform::{Native, Platform};
 use touptek_mcp::server::{TouptekServer, Worker};
 
 #[tokio::main]
@@ -45,7 +46,8 @@ async fn main() -> Result<()> {
                      HTTP: --listen IP:PORT (default 127.0.0.1:8080), --allow-host HOST[:PORT] (repeatable).\n\
                      Endpoint: /mcp (Streamable HTTP). Optional authentication: TOUPTEK_MCP_TOKEN (32+ random characters).\n\
                      Wildcard binding requires --allow-host for the actual LAN hostname/IP.\n\
-                     Default transport: stdio. Native V4L2/libusb; no external executables."
+                     Default transport: stdio. Backend: {}; no external executables.",
+                    Native::NAME
                 );
                 return Ok(());
             }
@@ -88,7 +90,7 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        eprintln!("touptek-mcp: native V4L2/libusb; stdio transport");
+        eprintln!("touptek-mcp: {}; stdio transport", Native::NAME);
         let service = TouptekServer::new(worker.clone())
             .serve(rmcp::transport::stdio())
             .await?;

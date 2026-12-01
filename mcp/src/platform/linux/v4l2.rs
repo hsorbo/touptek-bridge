@@ -1,4 +1,4 @@
-//! Typed Linux V4L2 wrappers used by the ToupTek backend.
+//! Typed Linux V4L2 ioctl wrappers.
 use anyhow::{Context, Result, ensure};
 use std::{ffi::c_void, io, mem};
 use v4l::{Device, v4l_sys as sys, v4l2};

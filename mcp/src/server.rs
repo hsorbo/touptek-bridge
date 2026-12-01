@@ -85,7 +85,7 @@ pub struct TouptekServer {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DeviceArgs {
-    /// USB port id or capture path from list_microscopes. Omit only when one microscope is connected.
+    /// USB port id or video source path from list_microscopes. Omit only when one microscope is connected.
     device: Option<String>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -107,7 +107,7 @@ struct CaptureArgs {
     device: Option<String>,
     #[serde(default)]
     options: CaptureOptions,
-    /// Also save the exact camera JPEG to the server's configured capture directory.
+    /// Also save the returned JPEG bytes to the server's configured capture directory.
     #[serde(default)]
     save: bool,
 }
@@ -116,7 +116,7 @@ struct CaptureArgs {
 struct PrivateArgs {
     device: Option<String>,
     changes: Vec<PrivateChange>,
-    /// True only after user permission to interrupt active video. Never use with ToupLite.
+    /// Required on platforms where private writes interrupt video (Linux), and only after user permission. Never use with ToupLite.
     #[serde(default)]
     allow_interrupt_stream: bool,
 }
@@ -133,7 +133,7 @@ struct ResetPrivateArgs {
 #[serde(deny_unknown_fields)]
 struct OnceArgs {
     device: Option<String>,
-    /// Permit focus movement and detaching uvcvideo, interrupting active capture.
+    /// Permit focus movement; on Linux also permits detaching uvcvideo, interrupting active capture.
     #[serde(default)]
     allow_interrupt_stream: bool,
 }
@@ -166,7 +166,7 @@ fn contents(payload: Payload) -> Result<Vec<ContentBlock>> {
         } => vec![
             ContentBlock::text(serde_json::to_string(&serde_json::json!({
                 "device":device,"frame":frame,"saved_path":saved_path,
-                "processing":"none; original JPEG bytes from the microscope's MJPEG stream"
+                "processing":frame.processing
             }))?),
             ContentBlock::image(STANDARD.encode(&frame.jpeg), "image/jpeg"),
         ],
@@ -176,14 +176,14 @@ fn contents(payload: Payload) -> Result<Vec<ContentBlock>> {
 #[tool_router]
 impl TouptekServer {
     #[tool(
-        description = "Discover connected a547:000b microscopes, USB ids, firmware revisions, serials and native V4L2 capture/metadata nodes. Includes devices with unbound drivers or inaccessible nodes. Read-only.",
+        description = "Discover connected a547:000b microscopes, USB ids, firmware revisions, serials and native video sources (V4L2 nodes on Linux, AVFoundation device ids on macOS). Includes devices with unbound drivers or inaccessible sources. Read-only.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_microscopes(&self) -> CallToolResult {
         self.execute(Hardware::list).await
     }
     #[tool(
-        description = "Read microscope capabilities natively: actual control mappings and values/ranges, camera formats/resolutions/frame intervals, private command catalog and known defaults, unsupported features and caveats. No writes, detach or streaming.",
+        description = "Read microscope capabilities natively: platform backend, actual control mappings and values/ranges, camera formats/resolutions/frame rates, private command catalog, whether private commands interrupt video on this platform, known defaults, unsupported features and caveats. No writes, detach or streaming.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_capabilities(&self, Parameters(args): Parameters<DeviceArgs>) -> CallToolResult {
@@ -191,7 +191,7 @@ impl TouptekServer {
             .await
     }
     #[tool(
-        description = "Read actual focus, exposure_time, gain, wb_red, wb_green and wb_blue using native V4L2 ioctls. Includes raw-unit ranges and device-advertised defaults. Corrected firmware-specific meanings, not nominal UVC names.",
+        description = "Read actual focus, exposure_time, gain, wb_red, wb_green and wb_blue natively (V4L2 ioctls on Linux, UVC class requests over libusb on macOS). Includes raw-unit ranges and device-advertised defaults. Corrected firmware-specific meanings, not nominal UVC names.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_controls(&self, Parameters(args): Parameters<DeviceArgs>) -> CallToolResult {
@@ -199,28 +199,28 @@ impl TouptekServer {
             .await
     }
     #[tool(
-        description = "Set selected actual microscope controls through native V4L2 ioctls, without detaching uvcvideo. Focus physically moves the lens. Values use raw firmware units. Validates the entire batch and checks readback; attempts rollback on failure. Sequential, not hardware-atomic. Does not switch automatic/manual modes."
+        description = "Set selected actual microscope controls natively, without detaching the video driver or interrupting video. Focus physically moves the lens. Values use raw firmware units. Validates the entire batch and checks readback; attempts rollback on failure. Sequential, not hardware-atomic. Does not switch automatic/manual modes."
     )]
     async fn set_controls(&self, Parameters(args): Parameters<SetArgs>) -> CallToolResult {
         self.execute(move |h| h.set_controls(args.device.as_deref(), &args.changes))
             .await
     }
     #[tool(
-        description = "Reset explicitly selected direct microscope controls to device-advertised GET_DEF values, with native ioctls and checked readback. These may differ from ToupLite UI defaults. Resetting focus moves the lens. No implicit reset-all, calibration or factory reset."
+        description = "Reset explicitly selected direct microscope controls to device-advertised GET_DEF values, with checked readback. These may differ from ToupLite UI defaults. Resetting focus moves the lens. No implicit reset-all, calibration or factory reset."
     )]
     async fn reset_controls(&self, Parameters(args): Parameters<ResetArgs>) -> CallToolResult {
         self.execute(move |h| h.reset_controls(args.device.as_deref(), &args.settings))
             .await
     }
     #[tool(
-        description = "Capture an actual microscope image using native V4L2 mmap. Returns the original JPEG bytes inline, at an exact advertised MJPEG resolution, without cropping/scaling/re-encoding. Default 1920x1080. Optionally save with save=true if server has --capture-dir. Close other capture apps; busy devices error rather than being evicted. Releases buffers and restores previous format/frame interval."
+        description = "Capture an actual microscope image at an exact advertised MJPEG resolution, without cropping or scaling. Linux: original camera JPEG bytes via V4L2 mmap. macOS: AVFoundation-decoded frame re-encoded as JPEG (the metadata's processing field says which). Default 1920x1080. Optionally save with save=true if server has --capture-dir. Close other capture apps; busy devices error rather than being evicted. Restores the previous format afterwards."
     )]
     async fn capture_image(&self, Parameters(args): Parameters<CaptureArgs>) -> CallToolResult {
         self.execute(move |h| h.capture(args.device.as_deref(), &args.options, args.save))
             .await
     }
     #[tool(
-        description = "Native private USB controls: flips, actual brightness/contrast/gamma/saturation/sharpness, denoise, exposure target/auto, WB/AF modes, antiflicker, color mode and bitrate. INTERRUPTS VIDEO: explicit allow_interrupt_stream=true is required after user permission. Detaches uvcvideo, serializes command-select/data writes, releases and reattaches. No verified readback or private rollback; partial changes may remain. See get_capabilities for conservative limits and unresolved semantics. Never run with ToupLite."
+        description = "Native private USB controls: flips, actual brightness/contrast/gamma/saturation/sharpness, denoise, exposure target/auto, WB/AF modes, antiflicker, color mode and bitrate. Serialized command-select/data writes. Linux: INTERRUPTS VIDEO by detaching then reattaching uvcvideo; explicit allow_interrupt_stream=true is required after user permission. macOS: shares the control pipe with Apple's UVC driver, video continues, the flag is not required. No verified readback or private rollback; partial changes may remain. See get_capabilities for conservative limits and unresolved semantics. Never run with ToupLite."
     )]
     async fn set_private_controls(
         &self,
@@ -236,7 +236,7 @@ impl TouptekServer {
         .await
     }
     #[tool(
-        description = "Reset selected private controls to Defaults-button values actually captured from ToupLite: exposure_target=6, denoise=10, auto_exposure=1, sharpness=20, saturation=50, gamma=10, brightness=50, bitrate=20. Unknown defaults are rejected. INTERRUPTS VIDEO: requires explicit allow_interrupt_stream=true. Native libusb only. No calibration, factory reset, complete UI-group replay or verified readback."
+        description = "Reset selected private controls to Defaults-button values actually captured from ToupLite: exposure_target=6, denoise=10, auto_exposure=1, sharpness=20, saturation=50, gamma=10, brightness=50, bitrate=20. Unknown defaults are rejected. On Linux INTERRUPTS VIDEO and requires explicit allow_interrupt_stream=true. Native libusb only. No calibration, factory reset, complete UI-group replay or verified readback."
     )]
     async fn reset_private_controls(
         &self,
@@ -252,7 +252,7 @@ impl TouptekServer {
         .await
     }
     #[tool(
-        description = "Send the observed Once autofocus command (private 0x22 <- 3) natively over USB. Moves focus and INTERRUPTS VIDEO by detaching then reattaching uvcvideo. Requires explicit allow_interrupt_stream=true after user permission. USB success does not prove optical focus success; state-dependent firmware behavior remains incompletely verified. No calibration."
+        description = "Send the observed Once autofocus command (private 0x22 <- 3) natively over USB. Moves focus. On Linux INTERRUPTS VIDEO by detaching then reattaching uvcvideo, and requires explicit allow_interrupt_stream=true after user permission. USB success does not prove optical focus success; state-dependent firmware behavior remains incompletely verified. No calibration."
     )]
     async fn autofocus_once(&self, Parameters(args): Parameters<OnceArgs>) -> CallToolResult {
         self.execute(move |h| {
@@ -274,6 +274,6 @@ impl ServerHandler for TouptekServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("touptek-mcp",env!("CARGO_PKG_VERSION")))
-            .with_instructions("Native X5FCAM4K8MPA microscope server. Start with list_microscopes and get_capabilities. Actual controls have corrected firmware-specific names and raw units. capture_image returns original camera JPEG bytes, not a desktop screenshot or processed image. No zoom, scaling, recording, calibration or subprocess tools. Obtain explicit user permission before private USB operations interrupting video. Never run with ToupLite. Once started, hardware operations retain ownership through request cancellation to complete cleanup; SIGKILL or unplugging cannot guarantee recovery.")
+            .with_instructions("Native X5FCAM4K8MPA microscope server. Start with list_microscopes and get_capabilities. Actual controls have corrected firmware-specific names and raw units. capture_image returns a camera frame, not a desktop screenshot: original JPEG bytes on Linux, an AVFoundation-decoded and re-encoded JPEG on macOS. No zoom, scaling, recording, calibration or subprocess tools. Obtain explicit user permission before private USB operations that interrupt video (Linux). Never run with ToupLite. Once started, hardware operations retain ownership through request cancellation to complete cleanup; SIGKILL or unplugging cannot guarantee recovery.")
     }
 }

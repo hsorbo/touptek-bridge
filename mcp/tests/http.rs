@@ -173,13 +173,24 @@ async fn http_auth_host_origin_body_limits_and_native_discovery() {
     );
     assert!(tool_data(&first)["microscopes"].is_array());
     assert!(tool_data(&second)["microscopes"].is_array());
+    // HTTP auth doesn't bypass hardware consent (Linux, where private writes
+    // interrupt video) or private-value validation (every platform). Neither
+    // call may reach the camera, even with one attached.
+    #[cfg(target_os = "linux")]
     let refused = server
         .call(
             "tools/call",
             json!({"name":"autofocus_once","arguments":{}}),
         )
         .await;
-    assert_eq!(refused["result"]["isError"], true); // HTTP auth doesn't bypass hardware consent.
+    #[cfg(not(target_os = "linux"))]
+    let refused = server
+        .call(
+            "tools/call",
+            json!({"name":"set_private_controls","arguments":{"changes":[{"setting":"hflip","value":2}]}}),
+        )
+        .await;
+    assert_eq!(refused["result"]["isError"], true);
     let response = server
         .post("tools/list", json!({}), Some(TOKEN))
         .header(header::HOST, "attacker.example")

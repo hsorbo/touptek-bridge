@@ -3,25 +3,36 @@
 Native Rust MCP server for the **X5FCAM4K8MPA**, USB **`a547:000b`**,
 part of [touptek-bridge](../README.md). Licensed under [MIT](../LICENSE).
 
-**No subprocesses or external executable dependencies.**
-V4L2 operations use native Linux ioctls/mmap; private controls use native libusb.
-Image capture returns the camera's original JPEG bytes—no decoder, crop,
-scaler, encoder, optical-zoom claim or desktop screenshot code.
+**No subprocesses or external executable dependencies.** Runs on Linux and macOS:
+
+| | Linux | macOS |
+|---|---|---|
+| Discovery | sysfs + V4L2 nodes | libusb + AVFoundation device id |
+| Direct controls | V4L2 ioctls (uvcvideo) | UVC class requests over libusb |
+| Private controls | libusb, **detaches uvcvideo, interrupts video** | libusb, shared with Apple's UVC driver, video continues |
+| Capture | V4L2 mmap, **original camera JPEG bytes** | AVFoundation, **decoded by macOS, re-encoded as JPEG** (quality 92) |
+
+No crop, scaler, optical-zoom claim or desktop screenshot code on either
+platform. On macOS the camera's original JPEG bytes are not reachable without
+detaching Apple's driver (root only), so capture metadata states the
+re-encoding in its `processing` field.
 
 ## Build
 
-Requires Linux and Rust **1.89+**.
+Requires Linux or macOS and Rust **1.89+**.
 Run the commands below from the `touptek-bridge` repository root.
 
 Build prerequisites:
 
 - C toolchain and pkg-config.
 - libusb development headers/library.
-- Linux V4L2 headers and libclang for generating native bindings.
+- Linux only: V4L2 headers and libclang for generating native bindings.
 
 For example, package names are `libusb-1.0-0-dev`, `libclang-dev`,
 `linux-libc-dev`, `pkg-config`, and `build-essential` on Debian/Ubuntu;
 `libusb`, `clang`, `linux-api-headers`, `pkgconf`, and `base-devel` on Arch.
+On macOS, install the Xcode command-line tools and `brew install libusb pkgconf`;
+V4L2 headers and libclang are not needed there.
 
 ```sh
 cargo build --release --locked -p touptek-mcp
@@ -34,6 +45,11 @@ dependency uses its **direct `v4l2` backend**, not libv4l conversion/emulation.
 Your user needs permission to open the video nodes. Private operations also
 need access to the corresponding USB device. Do not solve permissions by
 running the server as root.
+
+On macOS no USB permissions are needed, but capture needs **camera permission**,
+which macOS grants to the app that launched the server (your terminal or MCP
+client). The first capture triggers the prompt; if it was denied, enable it in
+System Settings → Privacy & Security → Camera.
 
 ## Transports: stdio and Streamable HTTP
 
@@ -288,6 +304,12 @@ Some numeric mode labels, bitrate units and setting persistence remain unknown.
 In particular, WB mode 2 generated additional application traffic, so setting
 that mode register alone is not claimed as a complete replay of its UI action.
 
+On **macOS**, private writes go over the default control pipe shared with
+Apple's UVC driver: no detach, no claim, video continues, and
+`allow_interrupt_stream` is not required. `get_capabilities` reports this as
+`"private_access": "shared_control_pipe"`. The rest of this section describes
+**Linux**.
+
 **The user must explicitly permit video interruption** before passing
 `allow_interrupt_stream: true`. Stock `uvcvideo` owns the private channel's
 interface. The server:
@@ -347,22 +369,30 @@ motor travel or optical focus. Calibration is not exposed.
 
 ## Implementation and ownership
 
+OS-independent modules know the device; `platform/` knows the operating system.
+Each backend implements the `Platform` trait in `platform/mod.rs`.
+
 | Module | Responsibility |
 |---|---|
-| `discovery.rs` | sysfs USB identity and native V4L2 node queries. |
-| `native.rs` | Narrow typed wrappers around generated V4L2 UAPI bindings. |
-| `controls.rs` | Corrected mappings, native control I/O, validation/readback/rollback. |
-| `capture.rs` | Native bounded mmap capture and non-panicking cleanup guards. |
-| `protocol.rs` | Private USB protocol and ownership cleanup, independently mockable. |
-| `backend.rs` | Hardware operations, capability reports and optional exact-byte saves. |
+| `discovery.rs` | Microscope identity, USB port ids, selection and profile check. |
+| `controls.rs` | Corrected function → nominal UVC control mapping; validation/readback/rollback over a mockable `ControlIo`. |
+| `protocol.rs` | Private command protocol; `ControlPipe` writes plus optional `InterfaceOwnership` (detach/claim) sessions, independently mockable. |
+| `capture.rs` | Capture options, frame metadata, structural JPEG validation. |
+| `usb.rs` | Identity-verified libusb handle for the video-control interface. |
+| `backend.rs` | Hardware operations over `platform::Native`, capability reports and optional saves. |
+| `platform/linux/` | sysfs discovery, V4L2 ioctl wrappers, V4L2 controls, bounded mmap capture, uvcvideo detach. |
+| `platform/macos/` | libusb discovery, UVC class-request controls, AVFoundation capture and re-encoding. |
 | `server.rs` | MCP tools and one dedicated hardware-worker thread. |
 | `http.rs` | Streamable HTTP, bearer authentication and host/origin restrictions. |
 | `main.rs` | Transport selection and graceful shutdown. |
 
-Production Rust dependencies: `rmcp`, `serde`, `serde_json`, `tokio`, `v4l`,
-`rusb`, `base64`, `anyhow`, `libc` (poll/mmap), `fs2` (advisory process lock),
-`axum` (HTTP), `tokio-util` (shutdown) and `subtle` (constant-time token comparison).
-`jpeg-decoder`, `tempfile` and `reqwest` are **test-only** dependencies.
+Production Rust dependencies: `rmcp`, `serde`, `serde_json`, `tokio`,
+`rusb`, `base64`, `anyhow`, `fs2` (advisory process lock), `axum` (HTTP),
+`tokio-util` (shutdown) and `subtle` (constant-time token comparison).
+Linux only: `v4l` and `libc` (poll/mmap). macOS only: the `objc2` AVFoundation,
+CoreMedia, CoreVideo and Foundation bindings, `block2`, `dispatch2` and
+`jpeg-encoder`. `jpeg-decoder`, `tempfile`, `reqwest` and `libc` (test
+signals) are **test-only** dependencies.
 
 The worker serializes all hardware operations. Server processes also coordinate
 through `touptek-bridge.lock` in the system temporary directory (`TMPDIR`, or `/tmp`
@@ -413,6 +443,10 @@ cargo test --locked --test http native_capture_over_http_with_empty_path -- --ig
 # Also checks selected-default reset if original focus already equals its default:
 cargo test --locked --test focus -- --ignored --nocapture
 ```
+
+The default suite never sends private commands to hardware. Without consent
+they are refused before USB only on Linux, so the guard tests that rely on
+that refusal run only there.
 
 Private USB commands/Once autofocus are tested with simulated transports by
 default. Real private-control tests require separate permission to interrupt
