@@ -228,7 +228,9 @@ Automatic/manual modes are not silently changed.
 ```
 
 Focus writes physically request lens movement. All batch values and step sizes
-are checked before the first write. Each write is checked by readback. A failure
+are checked before the first write. Each write is checked by readback. Focus
+readback reports the old position until the motor arrives (about 0.1 s for one
+step, 1.1 s for 512 units on macOS), so it is polled for up to 4 s. A failure
 triggers rollback attempts, including the failing write, because it may have
 reached the device before an error was reported. Rollback errors are surfaced.
 This is **not a hardware-atomic transaction**, and unrelated programs do not
@@ -300,9 +302,27 @@ Available settings: `hflip`, `vflip`, `exposure_target`, `denoise`, `wb_mode`,
 
 Get the accepted-value catalog from `get_capabilities`. These are conservative
 envelopes derived from recorded values, **not validated firmware ranges**.
-Some numeric mode labels, bitrate units and setting persistence remain unknown.
-In particular, WB mode 2 generated additional application traffic, so setting
-that mode register alone is not claimed as a complete replay of its UI action.
+Mode values checked against the scope's own HDMI menu (2026-12-01):
+
+| Setting | Values |
+|---|---|
+| `color_mode` | 0 color, 1 black and white |
+| `wb_mode` | 0 Manual, 1 Auto (R/B gains keep adjusting, green fixed at 512), 2 ROI (balances once on the area chosen in the scope's menu, then holds) |
+| `antiflicker` | 0 AC 60 Hz (by elimination, matching ToupTek's SDK), 1 AC 50 Hz, 2 DC |
+| `af_mode` | Write 2 = One Push AF (contrast scan of about 3 s; the scope shows "Focusing", then "Focused"). Write 3 = conjugate calibration, the menu's "Conj. Cal.": the sensor returns to the C-mount position, focus 288. This matches ToupTek's SDK (0 manual, 1 auto, 2 once, 3 conjugate calibration). **`autofocus_once` sends 3, so it currently performs Conj. Cal., not autofocus.** The menu's modes (Auto Focus, Manual Focus, AF + EDF, Auto EDF) revert to Manual after leaving it. Readback was 4 in every case, probably Manual. |
+
+Other numeric mode labels and bitrate units remain unknown. Settings made in
+the scope's menu survive a USB replug. WB mode 2 generated additional
+application traffic, probably the ROI area, so setting that mode register alone
+is not claimed as a complete replay of its UI action.
+
+**Readback exists, though this server does not use it yet.** Selecting a
+command (`0x0f ← command`) without a data write, then `GET_CUR` on the data
+selector (`bmRequestType 0xa1`, `wValue 0x0b00`, `wIndex 0x0100`, 2 bytes)
+returns that setting's current value. Selecting alone did not change any
+setting. Verified for every setting except `af_mode`, which always reads 4:
+modes against the scope's menu, the rest by writing, reading back and
+restoring. `GET_CUR` on `0x0f` reads 1 regardless of the selected command.
 
 On **macOS**, private writes go over the default control pipe shared with
 Apple's UVC driver: no detach, no claim, video continues, and

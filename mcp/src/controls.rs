@@ -4,7 +4,7 @@
 use anyhow::{Result, bail, ensure};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, thread, time::Duration};
 
 #[derive(
     Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
@@ -72,7 +72,19 @@ impl Setting {
             signed,
         }
     }
+    /// How long readback may lag a write. The focus motor reports its old
+    /// position until it arrives: about 0.1 s for one step and 1.1 s for 512
+    /// raw units on macOS (2026-12-01), so a full-range move takes about 2 s.
+    pub fn settle_timeout(self) -> Duration {
+        match self {
+            Self::Focus => Duration::from_secs(4),
+            _ => Duration::ZERO,
+        }
+    }
 }
+
+/// Interval between readback polls while a control settles.
+pub const SETTLE_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ControlInfo {
@@ -116,6 +128,10 @@ pub trait ControlIo {
     fn inspect(&mut self, setting: Setting) -> Result<ControlInfo>;
     fn read(&mut self, setting: Setting) -> Result<i64>;
     fn write(&mut self, setting: Setting, value: i64) -> Result<()>;
+    /// Wait between readback polls; mockable so tests do not sleep.
+    fn pause(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
 }
 
 pub fn read_all(io: &mut impl ControlIo) -> Result<Vec<ControlState>> {
@@ -157,14 +173,25 @@ fn validate(info: &ControlInfo, value: i64) -> Result<()> {
     Ok(())
 }
 
+/// Write, then read back until the value matches or the setting's settle
+/// timeout passes.
 fn checked_write(io: &mut impl ControlIo, change: &Change) -> Result<()> {
     io.write(change.setting, change.value)?;
-    let actual = io.read(change.setting)?;
+    let polls = change.setting.settle_timeout().as_millis() / SETTLE_POLL.as_millis();
+    let mut actual = io.read(change.setting)?;
+    for _ in 0..polls {
+        if actual == change.value {
+            break;
+        }
+        io.pause(SETTLE_POLL);
+        actual = io.read(change.setting)?;
+    }
     ensure!(
         actual == change.value,
-        "{:?}: requested {}, read back {actual}. Automatic mode may be overriding writes.",
+        "{:?}: requested {}, read back {actual} after {:?}. Automatic mode may be overriding writes.",
         change.setting,
-        change.value
+        change.value,
+        change.setting.settle_timeout()
     );
     Ok(())
 }
@@ -247,6 +274,10 @@ mod tests {
         writes: Vec<(Setting, i64)>,
         fail_once: Option<Setting>,
         ignore_once: Option<Setting>,
+        /// Reads that still return the previous value after a write.
+        lag_reads: u32,
+        lagging: Option<(Setting, i64, u32)>,
+        pauses: u32,
     }
     impl Mock {
         fn new() -> Self {
@@ -255,6 +286,9 @@ mod tests {
                 writes: vec![],
                 fail_once: None,
                 ignore_once: None,
+                lag_reads: 0,
+                lagging: None,
+                pauses: 0,
             }
         }
     }
@@ -275,10 +309,23 @@ mod tests {
             })
         }
         fn read(&mut self, setting: Setting) -> Result<i64> {
+            if let Some((lagging, old, remaining)) = self.lagging
+                && lagging == setting
+                && remaining > 0
+            {
+                self.lagging = Some((lagging, old, remaining - 1));
+                return Ok(old);
+            }
             Ok(self.values[&setting])
+        }
+        fn pause(&mut self, _duration: Duration) {
+            self.pauses += 1;
         }
         fn write(&mut self, setting: Setting, value: i64) -> Result<()> {
             self.writes.push((setting, value));
+            if self.lag_reads > 0 {
+                self.lagging = Some((setting, self.values[&setting], self.lag_reads));
+            }
             if self.ignore_once == Some(setting) {
                 self.ignore_once = None;
                 return Ok(());
@@ -319,6 +366,7 @@ mod tests {
             fn write(&mut self, setting: Setting, value: i64) -> Result<()> {
                 self.0.write(setting, value)
             }
+            fn pause(&mut self, _duration: Duration) {}
         }
         let mut io = ReadOnly(Mock::new());
         let change = Change {
@@ -346,6 +394,29 @@ mod tests {
             vec![(Setting::Focus, 22), (Setting::Focus, 20)]
         );
         assert_eq!(mock.values[&Setting::Focus], 20);
+    }
+    #[test]
+    fn focus_readback_waits_for_the_motor() {
+        let mut mock = Mock::new();
+        mock.lag_reads = 5;
+        let change = Change {
+            setting: Setting::Focus,
+            value: 40,
+        };
+        set(&mut mock, &[change]).unwrap();
+        assert_eq!(mock.writes, vec![(Setting::Focus, 40)]);
+        assert_eq!(mock.pauses, 5);
+    }
+    #[test]
+    fn only_focus_waits_for_readback() {
+        let mut mock = Mock::new();
+        mock.lag_reads = 1;
+        let change = Change {
+            setting: Setting::Gain,
+            value: 40,
+        };
+        assert!(set(&mut mock, &[change]).is_err());
+        assert_eq!(mock.pauses, 0);
     }
     #[test]
     fn validates_whole_batch_before_writing() {
